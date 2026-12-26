@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: service_requests_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U app -d service_requests_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      NODE_ENV: test
+      DATABASE_HOST: localhost
+      DATABASE_PORT: 5433
+      DATABASE_USER: app
+      DATABASE_PASSWORD: app
+      DATABASE_NAME: service_requests_test
+      TEST_DATABASE_NAME: service_requests_test
+      JWT_EXPIRES_IN: 1h
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Generate a throwaway JWT secret
+        run: echo "JWT_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+
+      - name: Unit tests
+        run: npm run test:cov
+
+      - name: Apply migrations and check entities match the schema
+        run: |
+          npm run migration:run
+          npm run migration:check
+
+      - name: End-to-end tests against PostgreSQL
+        run: npm run test:e2e:cov
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: coverage/

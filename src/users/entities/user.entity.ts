@@ -4,11 +4,13 @@ import {
   CreateDateColumn,
   Entity,
   PrimaryGeneratedColumn,
+  Unique,
   UpdateDateColumn,
 } from 'typeorm';
 import { ProviderAvailability, Role } from '../user-role.enum';
 
 @Entity('users')
+@Unique('uq_users_id_role', ['id', 'role'])
 @Check(
   'chk_users_availability_only_for_providers',
   `("role" = 'PROVIDER') = ("availability" IS NOT NULL)`,

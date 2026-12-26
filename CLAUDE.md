@@ -18,9 +18,10 @@ npm run lint             # eslint
 npm run typecheck        # tsc --noEmit
 npm test                 # unit tests (co-located *.spec.ts)
 npm run test:e2e         # e2e tests against the real test database
+npm run verify           # everything CI runs
 ```
 
-Run `npm run typecheck && npm run lint && npm test && npm run test:e2e` before calling any task done.
+Run `npm run verify` (lint, typecheck, build, unit + e2e) before calling any task done.
 
 ## Layout
 
@@ -51,6 +52,9 @@ Dependency direction: controller → service → repository → TypeORM. Never s
 5. Re-accepting a request you already hold returns it unchanged (idempotent), never a second assignment.
 6. Allowed transitions live only in `src/requests/request-status.ts`: `PENDING → ACCEPTED | CANCELLED`, `ACCEPTED → COMPLETED`.
 7. Users get `404` for requests they are not allowed to see, so existence is not leaked.
+8. Only the customer and the assigned provider get the full request. Available, unassigned providers get `PendingRequestSummaryDto` (no customer id, rounded coordinates); unavailable providers see no pending requests.
+9. `customer_id` / `provider_id` can only reference users with the matching role, via composite foreign keys onto `users (id, role)`.
+10. Anything that deletes or overwrites data (tests, seed, migration revert) calls `assertSafeToMutate` first. Tests need `NODE_ENV=test` and a database name ending in `_test`; seed and revert need `NODE_ENV` of development/test and the database listed in `DESTRUCTIVE_OPS_ALLOWED_DATABASES`.
 
 Any change to assignment logic must keep `test/concurrency.e2e-spec.ts` green and should be reviewed with the `concurrency-reviewer` agent.
 
@@ -62,7 +66,7 @@ Any change to assignment logic must keep `test/concurrency.e2e-spec.ts` green an
 - Throw Nest HTTP exceptions from services; the global exception filter owns the error shape `{ statusCode, error, message, path, timestamp }`.
 - Schema changes go through a new migration; never edit an applied migration and never use `synchronize`.
 - Configuration comes from env vars validated at startup; no secrets in the repo, only `.env.example`.
-- Comments only for a non-obvious *why*. No banners, no restating code, no JSDoc on ordinary functions.
+- Comments only for a non-obvious _why_. No banners, no restating code, no JSDoc on ordinary functions.
 
 ## Out of scope (deliberate)
 

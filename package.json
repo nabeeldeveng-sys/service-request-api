@@ -14,10 +14,14 @@
     "typeorm": "typeorm-ts-node-commonjs -d src/config/data-source.ts",
     "migration:generate": "npm run typeorm -- migration:generate",
     "migration:run": "npm run typeorm -- migration:run",
-    "migration:revert": "npm run typeorm -- migration:revert",
+    "migration:revert": "ts-node src/database/revert-migration.ts",
     "seed": "ts-node src/database/seeds/seed.ts",
     "test": "jest",
-    "test:e2e": "jest --config test/jest-e2e.json --runInBand"
+    "test:e2e": "jest --config test/jest-e2e.json --runInBand",
+    "test:cov": "jest --coverage",
+    "test:e2e:cov": "jest --config test/jest-e2e.json --runInBand --coverage",
+    "migration:check": "npm run typeorm -- migration:generate src/database/migrations/PendingChanges --check",
+    "verify": "npm run lint && npm run typecheck && npm run build && npm run test:cov && npm run test:e2e:cov"
   },
   "author": "",
   "license": "UNLICENSED",
@@ -75,6 +79,15 @@
     "transform": {
       "^.+\\.ts$": "ts-jest"
     },
-    "testEnvironment": "node"
+    "testEnvironment": "node",
+    "collectCoverageFrom": [
+      "**/*.ts",
+      "!**/*.spec.ts",
+      "!main.ts",
+      "!database/migrations/**",
+      "!database/seeds/seed.ts",
+      "!config/data-source.ts"
+    ],
+    "coverageDirectory": "../coverage/unit"
   }
 }

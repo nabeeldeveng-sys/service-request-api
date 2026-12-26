@@ -1,6 +1,8 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { AuthUser } from '../common/types/auth-user';
-import { Role } from '../users/user-role.enum';
+import { User } from '../users/entities/user.entity';
+import { ProviderAvailability, Role } from '../users/user-role.enum';
+import { UsersRepository } from '../users/users.repository';
 import { ServiceRequest } from './entities/service-request.entity';
 import { RequestStatus } from './request-status';
 import { AcceptOutcome, RequestsRepository } from './requests.repository';
@@ -33,7 +35,12 @@ function makeRequest(overrides: Partial<ServiceRequest> = {}): ServiceRequest {
 
 describe('RequestsService', () => {
   let repo: jest.Mocked<RequestsRepository>;
+  let users: jest.Mocked<UsersRepository>;
   let service: RequestsService;
+
+  function providerIs(availability: ProviderAvailability): void {
+    users.findProviderById.mockResolvedValue({ availability } as User);
+  }
 
   beforeEach(() => {
     repo = {
@@ -44,7 +51,9 @@ describe('RequestsService', () => {
       complete: jest.fn(),
       cancel: jest.fn(),
     } as unknown as jest.Mocked<RequestsRepository>;
-    service = new RequestsService(repo);
+    users = { findProviderById: jest.fn() } as unknown as jest.Mocked<UsersRepository>;
+    providerIs(ProviderAvailability.AVAILABLE);
+    service = new RequestsService(repo, users);
   });
 
   describe('accept', () => {
@@ -59,17 +68,22 @@ describe('RequestsService', () => {
       await expect(service.accept(provider, 'request-1')).rejects.toBeInstanceOf(expected);
     });
 
-    it('returns the request for both a fresh and a repeated accept', async () => {
-      const accepted = makeRequest({ status: RequestStatus.ACCEPTED, providerId: provider.id });
-      repo.accept.mockResolvedValueOnce({ kind: 'accepted', request: accepted });
-      repo.accept.mockResolvedValueOnce({ kind: 'already-held', request: accepted });
+    it.each(['accepted', 'already-held'] as const)(
+      'treats %s as success and returns the full request',
+      async (kind) => {
+        repo.accept.mockResolvedValue({
+          kind,
+          request: makeRequest({ status: RequestStatus.ACCEPTED, providerId: provider.id }),
+        });
 
-      const first = await service.accept(provider, 'request-1');
-      const second = await service.accept(provider, 'request-1');
-
-      expect(first).toEqual(second);
-      expect(first).toMatchObject({ status: RequestStatus.ACCEPTED, providerId: provider.id });
-    });
+        await expect(service.accept(provider, 'request-1')).resolves.toMatchObject({
+          view: 'full',
+          status: RequestStatus.ACCEPTED,
+          providerId: provider.id,
+          customerId: customer.id,
+        });
+      },
+    );
   });
 
   describe('complete', () => {
@@ -116,12 +130,76 @@ describe('RequestsService', () => {
     });
   });
 
+  describe('list', () => {
+    it.each([
+      [ProviderAvailability.AVAILABLE, true],
+      [ProviderAvailability.UNAVAILABLE, false],
+    ])('includes the pending pool for a %s provider: %s', async (availability, included) => {
+      providerIs(availability);
+      repo.findVisible.mockResolvedValue([[], 0]);
+
+      await service.list(provider, { limit: 20, offset: 0 });
+
+      expect(repo.findVisible).toHaveBeenCalledWith(
+        expect.objectContaining({ includePendingPool: included }),
+      );
+    });
+
+    it('never asks for the pending pool on behalf of a customer', async () => {
+      repo.findVisible.mockResolvedValue([[], 0]);
+
+      await service.list(customer, { limit: 20, offset: 0 });
+
+      expect(users.findProviderById).not.toHaveBeenCalled();
+      expect(repo.findVisible).toHaveBeenCalledWith(
+        expect.objectContaining({ includePendingPool: false }),
+      );
+    });
+  });
+
   describe('findOne', () => {
-    it('lets any provider see a pending request', async () => {
+    it('gives an available, unassigned provider a redacted summary of a pending request', async () => {
+      repo.findById.mockResolvedValue(
+        makeRequest({
+          pickupLat: 31.52041,
+          pickupLng: 74.35871,
+          destinationLat: 31.4697,
+          destinationLng: 74.2728,
+        }),
+      );
+
+      const view = await service.findOne(otherProvider, 'request-1');
+
+      expect(view).toEqual({
+        view: 'summary',
+        id: 'request-1',
+        status: RequestStatus.PENDING,
+        approximatePickup: { latitude: 31.52, longitude: 74.36 },
+        approximateDestination: { latitude: 31.47, longitude: 74.27 },
+        tripDistanceKm: 9.9,
+        createdAt: expect.any(Date),
+      });
+      expect(view).not.toHaveProperty('customerId');
+    });
+
+    it('hides pending requests from an unavailable provider', async () => {
+      providerIs(ProviderAvailability.UNAVAILABLE);
       repo.findById.mockResolvedValue(makeRequest());
 
-      await expect(service.findOne(otherProvider, 'request-1')).resolves.toMatchObject({
-        id: 'request-1',
+      await expect(service.findOne(provider, 'request-1')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
+
+    it('gives the assigned provider full details even while unavailable', async () => {
+      providerIs(ProviderAvailability.UNAVAILABLE);
+      repo.findById.mockResolvedValue(
+        makeRequest({ status: RequestStatus.ACCEPTED, providerId: provider.id }),
+      );
+
+      await expect(service.findOne(provider, 'request-1')).resolves.toMatchObject({
+        view: 'full',
+        customerId: customer.id,
       });
     });
 

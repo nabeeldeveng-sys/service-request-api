@@ -149,4 +149,73 @@ describe('Authentication and authorization (e2e)', () => {
       expect(filtered.body.data.map((r: { id: string }) => r.id)).toEqual([mine]);
     });
   });
+
+  describe('customer data exposed to providers', () => {
+    const SENSITIVE_FIELDS = ['customerId', 'pickup', 'destination'];
+
+    it('gives available, unassigned providers only a redacted summary of pending requests', async () => {
+      const id = await createRequest(ctx, customer1);
+
+      const list = await ctx.http().get('/requests').set(auth(provider1)).expect(200);
+      const single = await ctx.http().get(`/requests/${id}`).set(auth(provider1)).expect(200);
+
+      for (const view of [list.body.data[0], single.body]) {
+        expect(view).toMatchObject({
+          view: 'summary',
+          id,
+          status: 'PENDING',
+          approximatePickup: { latitude: 31.52, longitude: 74.36 },
+          approximateDestination: { latitude: 31.47, longitude: 74.27 },
+          tripDistanceKm: expect.any(Number),
+        });
+        for (const field of SENSITIVE_FIELDS) expect(view).not.toHaveProperty(field);
+        expect(JSON.stringify(view)).not.toContain(ctx.ids['customer1@example.com']);
+      }
+    });
+
+    it('shows unavailable providers no pending requests at all', async () => {
+      const unavailable = ctx.tokens['provider3@example.com'];
+      const id = await createRequest(ctx, customer1);
+
+      const list = await ctx.http().get('/requests').set(auth(unavailable)).expect(200);
+      expect(list.body).toMatchObject({ data: [], total: 0 });
+
+      await ctx.http().get(`/requests/${id}`).set(auth(unavailable)).expect(404);
+    });
+
+    it('restores the pending pool once the provider becomes available again', async () => {
+      const provider3 = ctx.tokens['provider3@example.com'];
+      const id = await createRequest(ctx, customer1);
+      await ctx
+        .http()
+        .patch('/providers/me/availability')
+        .set(auth(provider3))
+        .send({ availability: 'AVAILABLE' })
+        .expect(200);
+
+      const list = await ctx.http().get('/requests').set(auth(provider3)).expect(200);
+
+      expect(list.body.data.map((r: { id: string }) => r.id)).toEqual([id]);
+    });
+
+    it('gives the assigned provider full details, even after going unavailable', async () => {
+      const id = await createRequest(ctx, customer1);
+      await ctx.http().post(`/requests/${id}/accept`).set(auth(provider1)).expect(200);
+      await ctx
+        .http()
+        .patch('/providers/me/availability')
+        .set(auth(provider1))
+        .send({ availability: 'UNAVAILABLE' })
+        .expect(200);
+
+      const res = await ctx.http().get(`/requests/${id}`).set(auth(provider1)).expect(200);
+
+      expect(res.body).toMatchObject({
+        view: 'full',
+        customerId: ctx.ids['customer1@example.com'],
+        pickup: SAMPLE_REQUEST.pickup,
+        destination: SAMPLE_REQUEST.destination,
+      });
+    });
+  });
 });

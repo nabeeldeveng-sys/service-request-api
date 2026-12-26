@@ -85,6 +85,24 @@ describe('Request lifecycle (e2e)', () => {
   });
 
   describe('availability', () => {
+    it('gives an unavailable provider the same answer for existing and unknown ids', async () => {
+      const unavailable = ctx.tokens['provider3@example.com'];
+      const id = await createRequest(ctx, customer);
+
+      const existing = await ctx
+        .http()
+        .post(`/requests/${id}/accept`)
+        .set(auth(unavailable))
+        .expect(409);
+      const unknown = await ctx
+        .http()
+        .post('/requests/6f1d2c1e-6a51-4c55-9d5e-3f1f2b9a7c10/accept')
+        .set(auth(unavailable))
+        .expect(409);
+
+      expect(existing.body.message).toBe(unknown.body.message);
+    });
+
     it('rejects acceptance by an unavailable provider', async () => {
       const id = await createRequest(ctx, customer);
 
@@ -183,6 +201,10 @@ describe('Request lifecycle (e2e)', () => {
       [
         'non-numeric coordinate',
         { ...SAMPLE_REQUEST, pickup: { latitude: 'north', longitude: 0 } },
+      ],
+      [
+        'numeric string coordinate',
+        { ...SAMPLE_REQUEST, pickup: { latitude: '31.5', longitude: '74.3' } },
       ],
       ['unknown field', { ...SAMPLE_REQUEST, providerId: '00000000-0000-0000-0000-000000000000' }],
     ])('rejects %s with 400 and the standard error shape', async (_label, body) => {

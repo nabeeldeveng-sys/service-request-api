@@ -7,6 +7,7 @@ import { DataSource } from 'typeorm';
 import { AppModule } from '../../src/app.module';
 import { configureApp } from '../../src/app.setup';
 import { JwtPayload } from '../../src/common/types/auth-user';
+import { assertSafeToMutate } from '../../src/database/safety';
 import { SEED_PASSWORD, SEED_USERS, seedUsers } from '../../src/database/seeds/seed-users';
 import { User } from '../../src/users/entities/user.entity';
 import { ProviderAvailability, Role } from '../../src/users/user-role.enum';
@@ -28,6 +29,7 @@ export async function createTestContext(): Promise<TestContext> {
   await app.init();
 
   const dataSource = app.get(DataSource);
+  await assertSafeToMutate(dataSource, 'test');
   await dataSource.runMigrations();
   await resetDatabase(dataSource);
 
@@ -48,6 +50,7 @@ export async function createTestContext(): Promise<TestContext> {
 }
 
 export async function resetDatabase(dataSource: DataSource): Promise<void> {
+  await assertSafeToMutate(dataSource, 'test');
   await dataSource.query('TRUNCATE service_requests');
   await dataSource.query(
     `DELETE FROM users WHERE email NOT IN (${SEED_USERS.map((_, i) => `$${i + 1}`).join(', ')})`,

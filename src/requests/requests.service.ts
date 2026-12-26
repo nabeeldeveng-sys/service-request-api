@@ -1,16 +1,29 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { AuthUser } from '../common/types/auth-user';
-import { Role } from '../users/user-role.enum';
+import { ProviderAvailability, Role } from '../users/user-role.enum';
+import { UsersRepository } from '../users/users.repository';
 import { CreateRequestDto } from './dto/create-request.dto';
 import { ListRequestsQueryDto } from './dto/list-requests-query.dto';
-import { RequestListResponseDto, RequestResponseDto } from './dto/request-response.dto';
+import {
+  PendingRequestSummaryDto,
+  RequestListResponseDto,
+  RequestResponseDto,
+  RequestView,
+} from './dto/request-response.dto';
 import { ServiceRequest } from './entities/service-request.entity';
 import { canTransition, RequestStatus } from './request-status';
 import { RequestsRepository } from './requests.repository';
 
+interface Viewer extends AuthUser {
+  canBrowsePending: boolean;
+}
+
 @Injectable()
 export class RequestsService {
-  constructor(private readonly requests: RequestsRepository) {}
+  constructor(
+    private readonly requests: RequestsRepository,
+    private readonly users: UsersRepository,
+  ) {}
 
   async create(customer: AuthUser, dto: CreateRequestDto): Promise<RequestResponseDto> {
     const created = await this.requests.create({
@@ -24,23 +37,26 @@ export class RequestsService {
   }
 
   async list(user: AuthUser, query: ListRequestsQueryDto): Promise<RequestListResponseDto> {
+    const viewer = await this.toViewer(user);
     const [rows, total] = await this.requests.findVisible({
-      userId: user.id,
-      role: user.role,
+      userId: viewer.id,
+      role: viewer.role,
+      includePendingPool: viewer.canBrowsePending,
       status: query.status,
       limit: query.limit,
       offset: query.offset,
     });
     return {
-      data: rows.map((r) => RequestResponseDto.from(r)),
+      data: rows.map((r) => this.present(viewer, r)),
       total,
       limit: query.limit,
       offset: query.offset,
     };
   }
 
-  async findOne(user: AuthUser, id: string): Promise<RequestResponseDto> {
-    return RequestResponseDto.from(await this.findVisibleOrThrow(user, id));
+  async findOne(user: AuthUser, id: string): Promise<RequestView> {
+    const viewer = await this.toViewer(user);
+    return this.present(viewer, await this.findVisibleOrThrow(viewer, id));
   }
 
   async accept(provider: AuthUser, id: string): Promise<RequestResponseDto> {
@@ -63,30 +79,40 @@ export class RequestsService {
   async complete(provider: AuthUser, id: string): Promise<RequestResponseDto> {
     const completed = await this.requests.complete(id, provider.id);
     if (completed) return RequestResponseDto.from(completed);
-    throw this.transitionError(
-      await this.findVisibleOrThrow(provider, id),
-      RequestStatus.COMPLETED,
-    );
+    const viewer = await this.toViewer(provider);
+    throw this.transitionError(await this.findVisibleOrThrow(viewer, id), RequestStatus.COMPLETED);
   }
 
   async cancel(customer: AuthUser, id: string): Promise<RequestResponseDto> {
     const cancelled = await this.requests.cancel(id, customer.id);
     if (cancelled) return RequestResponseDto.from(cancelled);
-    throw this.transitionError(
-      await this.findVisibleOrThrow(customer, id),
-      RequestStatus.CANCELLED,
-    );
+    const viewer = await this.toViewer(customer);
+    throw this.transitionError(await this.findVisibleOrThrow(viewer, id), RequestStatus.CANCELLED);
   }
 
-  private async findVisibleOrThrow(user: AuthUser, id: string): Promise<ServiceRequest> {
+  private async toViewer(user: AuthUser): Promise<Viewer> {
+    if (user.role !== Role.PROVIDER) return { ...user, canBrowsePending: false };
+    const provider = await this.users.findProviderById(user.id);
+    return { ...user, canBrowsePending: provider?.availability === ProviderAvailability.AVAILABLE };
+  }
+
+  private async findVisibleOrThrow(viewer: Viewer, id: string): Promise<ServiceRequest> {
     const request = await this.requests.findById(id);
-    if (!request || !this.canView(user, request)) throw new NotFoundException('Request not found');
+    if (!request || !this.canView(viewer, request)) {
+      throw new NotFoundException('Request not found');
+    }
     return request;
   }
 
-  private canView(user: AuthUser, request: ServiceRequest): boolean {
-    if (user.role === Role.CUSTOMER) return request.customerId === user.id;
-    return request.status === RequestStatus.PENDING || request.providerId === user.id;
+  private canView(viewer: Viewer, request: ServiceRequest): boolean {
+    if (viewer.role === Role.CUSTOMER) return request.customerId === viewer.id;
+    if (request.providerId === viewer.id) return true;
+    return viewer.canBrowsePending && request.status === RequestStatus.PENDING;
+  }
+
+  private present(viewer: Viewer, request: ServiceRequest): RequestView {
+    const isParty = request.customerId === viewer.id || request.providerId === viewer.id;
+    return isParty ? RequestResponseDto.from(request) : PendingRequestSummaryDto.from(request);
   }
 
   private transitionError(request: ServiceRequest, target: RequestStatus): ConflictException {

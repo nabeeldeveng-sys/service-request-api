@@ -21,6 +21,7 @@ export interface NewServiceRequest {
 export interface VisibleRequestsQuery {
   userId: string;
   role: Role;
+  includePendingPool: boolean;
   status?: RequestStatus;
   limit: number;
   offset: number;
@@ -56,11 +57,12 @@ export class RequestsRepository {
       qb.where('r.customerId = :userId', { userId: query.userId });
     } else {
       qb.where(
-        new Brackets((w) =>
-          w
-            .where('r.status = :pending', { pending: RequestStatus.PENDING })
-            .orWhere('r.providerId = :userId', { userId: query.userId }),
-        ),
+        new Brackets((w) => {
+          w.where('r.providerId = :userId', { userId: query.userId });
+          if (query.includePendingPool) {
+            w.orWhere('r.status = :pending', { pending: RequestStatus.PENDING });
+          }
+        }),
       );
     }
 
@@ -99,13 +101,14 @@ export class RequestsRepository {
       .getOne();
 
     const current = await em.findOneBy(ServiceRequest, { id: requestId });
-    if (!current) return { kind: 'not-found' };
-    if (current.status === RequestStatus.ACCEPTED && current.providerId === providerId) {
+    if (current?.status === RequestStatus.ACCEPTED && current.providerId === providerId) {
       return { kind: 'already-held', request: current };
     }
+    // checked before existence so an unavailable provider learns nothing about which ids exist
     if (provider?.availability !== ProviderAvailability.AVAILABLE) {
       return { kind: 'provider-unavailable' };
     }
+    if (!current) return { kind: 'not-found' };
 
     const result = await em
       .createQueryBuilder()

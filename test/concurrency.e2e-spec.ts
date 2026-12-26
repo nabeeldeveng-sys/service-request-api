@@ -116,6 +116,47 @@ describe('Assignment concurrency against the real database (e2e)', () => {
     }
   });
 
+  it('re-reads availability after waiting for the provider lock, so a concurrent change wins', async () => {
+    const providerId = ctx.ids['provider1@example.com'];
+    const id = await createRequest(ctx, customer);
+    const runner = ctx.dataSource.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    try {
+      await runner.query(`UPDATE users SET availability = 'UNAVAILABLE' WHERE id = $1`, [
+        providerId,
+      ]);
+
+      const accept = ctx
+        .http()
+        .post(`/requests/${id}/accept`)
+        .set(auth(ctx.tokens['provider1@example.com']))
+        .then((r) => r);
+      await waitForLockWaiters(1);
+      await runner.commitTransaction();
+
+      const res = await accept;
+      expect(res.status).toBe(409);
+      expect(res.body.message).toBe('Provider must be AVAILABLE to accept requests');
+      expect(await dbRow(id)).toEqual({ status: 'PENDING', provider_id: null });
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      await runner.release();
+    }
+  });
+
+  async function waitForLockWaiters(count: number): Promise<void> {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const [{ waiting }] = await ctx.dataSource.query<{ waiting: number }[]>(
+        `SELECT count(*)::int AS waiting FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+      );
+      if (waiting >= count) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('accept never blocked on the provider row lock');
+  }
+
   describe('database-level guarantees (bypassing the application)', () => {
     it('refuses a second ACCEPTED row for the same provider', async () => {
       const providerId = ctx.ids['provider1@example.com'];

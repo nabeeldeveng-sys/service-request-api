@@ -4,7 +4,19 @@
   "roots": ["<rootDir>/test"],
   "testEnvironment": "node",
   "testRegex": ".e2e-spec.ts$",
-  "transform": { "^.+\\.ts$": "ts-jest" },
+  "transform": {
+    "^.+\\.ts$": "ts-jest"
+  },
   "setupFiles": ["<rootDir>/test/setup-env.ts"],
-  "testTimeout": 30000
+  "testTimeout": 30000,
+  "collectCoverageFrom": [
+    "src/**/*.ts",
+    "!src/**/*.spec.ts",
+    "!src/main.ts",
+    "!src/database/migrations/**",
+    "!src/database/seeds/seed.ts",
+    "!src/config/data-source.ts"
+  ],
+  "coverageDirectory": "coverage/e2e",
+  "coverageReporters": ["text-summary", "lcov"]
 }

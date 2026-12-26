@@ -19,6 +19,7 @@ export interface ErrorResponse {
 
 const PG_UNIQUE_VIOLATION = '23505';
 const PG_CHECK_VIOLATION = '23514';
+const PG_FOREIGN_KEY_VIOLATION = '23503';
 const PG_INVALID_TEXT_REPRESENTATION = '22P02';
 
 @Catch()
@@ -60,7 +61,11 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     if (exception instanceof QueryFailedError) {
       const code = (exception.driverError as { code?: string }).code;
-      if (code === PG_UNIQUE_VIOLATION || code === PG_CHECK_VIOLATION) {
+      if (
+        code === PG_UNIQUE_VIOLATION ||
+        code === PG_CHECK_VIOLATION ||
+        code === PG_FOREIGN_KEY_VIOLATION
+      ) {
         return { statusCode: HttpStatus.CONFLICT, message: 'Request conflicts with current state' };
       }
       if (code === PG_INVALID_TEXT_REPRESENTATION) {

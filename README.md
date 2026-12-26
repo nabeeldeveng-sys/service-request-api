@@ -1,5 +1,7 @@
 # Service Request API
 
+[![CI](https://github.com/nabeeldeveng-sys/service-request-api/actions/workflows/ci.yml/badge.svg)](https://github.com/nabeeldeveng-sys/service-request-api/actions/workflows/ci.yml)
+
 Backend for a service request and assignment flow: customers create requests, available providers accept and complete them, and PostgreSQL guarantees a request is never assigned twice.
 
 **Stack:** NestJS 11 · TypeScript (strict) · TypeORM 0.3 · PostgreSQL 16 · JWT · class-validator · Swagger · Jest + Supertest
@@ -12,7 +14,7 @@ Prerequisites: Node.js 20+, Docker.
 
 ```bash
 npm install
-cp .env.example .env              # then set JWT_SECRET, e.g. `openssl rand -hex 32`
+cp .env.example .env              # then set JWT_SECRET (the app will not start without it): openssl rand -hex 32
 npm run db:up                     # postgres on localhost:5433 (dev + test databases)
 npm run migration:run
 npm run seed
@@ -40,20 +42,48 @@ All seeded accounts use the password `Password123!`.
 npm run db:up        # if not already running
 npm test             # unit tests
 npm run test:e2e     # end-to-end tests against the real postgres test database
+npm run verify       # everything CI runs: lint, typecheck, build, unit + e2e with coverage
 ```
 
-The e2e suite runs migrations against `service_requests_test` and resets data between tests; it never touches the dev database.
+The e2e suite runs migrations against `service_requests_test` and resets data between tests.
+
+### Safeguards against touching real data
+
+Tests, the seed script and `migration:revert` delete or overwrite data, so each one checks where it is pointed before writing anything (`src/database/safety.ts`). The checks are allow-lists: anything not explicitly permitted is refused.
+
+- **Tests** run only if `NODE_ENV=test` **and** the connected database reports a name ending in `_test`. The name comes from `SELECT current_database()` on the live connection, not from config, so a wrong host or a copied production URL is still caught. Starting the suite with any other `NODE_ENV` (e.g. `NODE_ENV=production npm run test:e2e`) fails immediately rather than being silently overridden. Every reset between tests repeats the check.
+- **The seed script and `migration:revert`** run only if `NODE_ENV` is explicitly `development` or `test` **and** the live database name is listed in `DESTRUCTIVE_OPS_ALLOWED_DATABASES`. An unset `NODE_ENV`, a production or staging environment, or any database not on that list is refused. This matters because the seed creates accounts with a published password.
+- **`JWT_SECRET` has no usable default.** It is empty in `.env.example`, and the app refuses to start until a real secret of at least 32 characters is set.
+
+Each case was verified against the real database: tests pointed at the dev database, tests started with `NODE_ENV=production`, the seed with an unset or non-local `NODE_ENV`, the seed against a database missing from the allow-list, and `migration:revert` with `NODE_ENV=production` were all refused, while the normal development flow still works.
+
+### Verification
+
+[CI](.github/workflows/ci.yml) runs on every push and pull request against a fresh PostgreSQL 16 service container:
+
+| Step                                     | Result at time of writing                           |
+| ---------------------------------------- | --------------------------------------------------- |
+| `npm run lint`                           | 0 errors, 0 warnings                                |
+| `npm run typecheck`                      | 0 errors (`strict`)                                 |
+| `npm run build`                          | succeeds                                            |
+| `npm run test:cov` (unit)                | 45 / 45 passed                                      |
+| `migration:run` + `migration:check`      | migrations apply cleanly; entities match the schema |
+| `npm run test:e2e:cov` (real PostgreSQL) | 52 / 52 passed, 95% line coverage of `src/`         |
+
+`migration:check` fails the build if an entity changes without a matching migration.
 
 ### Scripts
 
-| Script                                                 | Purpose                                    |
-| ------------------------------------------------------ | ------------------------------------------ |
-| `db:up` / `db:down`                                    | start / stop postgres in Docker            |
-| `migration:run` / `migration:revert`                   | apply / roll back migrations               |
-| `migration:generate -- src/database/migrations/<Name>` | generate a migration from entity changes   |
-| `seed`                                                 | upsert the test accounts                   |
-| `start:dev` / `build` / `start`                        | run in watch mode / compile / run compiled |
-| `lint` / `typecheck` / `format`                        | static checks                              |
+| Script                                                 | Purpose                                          |
+| ------------------------------------------------------ | ------------------------------------------------ |
+| `db:up` / `db:down`                                    | start / stop postgres in Docker                  |
+| `migration:run` / `migration:revert`                   | apply / roll back migrations (revert is guarded) |
+| `migration:generate -- src/database/migrations/<Name>` | generate a migration from entity changes         |
+| `seed`                                                 | upsert the test accounts                         |
+| `verify`                                               | run every CI check locally                       |
+| `migration:check`                                      | fail if entities and migrations disagree         |
+| `start:dev` / `build` / `start`                        | run in watch mode / compile / run compiled       |
+| `lint` / `typecheck` / `format`                        | static checks                                    |
 
 ### Environment
 
@@ -140,9 +170,16 @@ The transition table lives in one place, `src/requests/request-status.ts`. Each 
 
 ### Visibility
 
-- **Customers** see only their own requests.
-- **Providers** see all `PENDING` requests (the pool they can accept from) plus requests assigned to them.
-- Anything else returns `404`, not `403`, so callers cannot probe which request IDs exist.
+| Viewer                               | Sees                                                      | Detail               |
+| ------------------------------------ | --------------------------------------------------------- | -------------------- |
+| Customer                             | their own requests                                        | full                 |
+| Provider assigned to the request     | that request, whether or not they are currently available | full                 |
+| `AVAILABLE` provider, not assigned   | `PENDING` requests (the pool they can accept from)        | **redacted summary** |
+| `UNAVAILABLE` provider, not assigned | nothing                                                   | –                    |
+
+The redacted summary (`"view": "summary"`) omits the customer ID and exact coordinates. It carries pickup and destination rounded to two decimals (about 1 km) and the trip distance, which is enough to decide whether to take a job but not enough to locate the customer. Full details are released only to the provider who wins the accept. Every response carries `"view": "full"` or `"view": "summary"` so clients can tell them apart.
+
+Reads (`GET`) of anything a caller may not see return `404`, not `403`. One deliberate exception: an available provider who tries to accept a request that is no longer pending gets `409`, because a provider who loses a race saw that request moments earlier and needs a clear answer. That reveals only that a random UUID exists, never its contents. Unavailable providers get the same `409` for every id, existing or not.
 
 ---
 
@@ -171,9 +208,24 @@ The guarantee comes from PostgreSQL, so it holds no matter how many API instance
 
 3. **Status / provider consistency: a CHECK constraint.** `PENDING` and `CANCELLED` rows must have no provider; `ACCEPTED` and `COMPLETED` rows must have one. A half-assigned row cannot exist.
 
-4. **Provider row lock.** The accept runs in a transaction that first takes `SELECT … FOR UPDATE` on the provider's row. That serializes one provider's concurrent accepts and stops an availability change from interleaving with an accept, so "only available providers accept" is checked against a value that cannot change until commit.
+4. **Correct roles: composite foreign keys.** `customer_id` must belong to a `CUSTOMER` and `provider_id` to a `PROVIDER`, enforced by the database rather than by guards alone:
 
-5. **Idempotent retries.** If the caller already holds the request, accept returns it unchanged with `200`. A client retrying after a timeout gets the same result and never creates a second assignment.
+   ```sql
+   ALTER TABLE users ADD CONSTRAINT uq_users_id_role UNIQUE (id, role);
+
+   -- customer_role / provider_role are pinned by CHECK constraints to 'CUSTOMER' / 'PROVIDER'
+   ALTER TABLE service_requests
+     ADD CONSTRAINT fk_service_requests_customer
+         FOREIGN KEY (customer_id, customer_role) REFERENCES users (id, role),
+     ADD CONSTRAINT fk_service_requests_provider
+         FOREIGN KEY (provider_id, provider_role) REFERENCES users (id, role);
+   ```
+
+   A CHECK constraint cannot look at another table, so the role is carried into the row and matched by the foreign key. As a side effect, a user's role cannot be changed while requests reference them. `test/database-constraints.e2e-spec.ts` proves each case with raw SQL.
+
+5. **Provider row lock.** The accept runs in a transaction that first takes `SELECT … FOR UPDATE` on the provider's row. That serializes one provider's concurrent accepts and stops an availability change from interleaving with an accept, so "only available providers accept" is checked against a value that cannot change until commit.
+
+6. **Idempotent retries.** If the caller already holds the request, accept returns it unchanged with `200`. A client retrying after a timeout gets the same result and never creates a second assignment.
 
 ### How it is tested
 
@@ -216,7 +268,8 @@ Each feature module follows **controller → service → repository**: controlle
 
 - **Auth is local JWT** with bcrypt-hashed passwords for seeded users, as the brief excludes registration and password recovery. In production I would use a managed identity provider and short-lived access tokens with refresh tokens.
 - **Accepting requires `AVAILABLE`**, but accepting does not change availability automatically. A provider can go `UNAVAILABLE` while holding a request and still complete it.
-- **Providers see all pending requests**, regardless of their own availability; availability is enforced at accept time.
+- **Unavailable providers cannot browse the pending pool**; available providers see only a redacted summary until they win the accept.
+- **Coordinates in summaries are rounded, not hidden**, so providers can still judge distance. If exact location were even more sensitive, the next step would be a coarser grid (e.g. geohash cells) or showing distance from the provider only.
 - **Losing a race returns `409`**, not `404`, because the provider legitimately saw the request moments earlier.
 - **Re-accepting a request you already hold returns `200`** (idempotent). Re-completing or re-cancelling returns `409`, since those are not retry-safe in the same way.
 - **Coordinates** are stored as `double precision` with range CHECK constraints in addition to DTO validation.
@@ -224,7 +277,7 @@ Each feature module follows **controller → service → repository**: controlle
 
 ## Known limitations
 
-- No geolocation-based matching; providers browse the full pending list.
+- No geolocation-based matching; available providers browse the whole (redacted) pending list.
 - No refresh tokens or token revocation; tokens live until `JWT_EXPIRES_IN`.
 - The rate limiter is in-memory, so it is per instance.
 - No real-time notifications; clients poll `GET /requests`.
